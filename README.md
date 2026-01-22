@@ -6,6 +6,7 @@ A terminal UI for exploring Sanity request logs and spotting high-bandwidth asse
 
 - Parses NDJSON request logs with `body.url`, `requestSize`, and `responseSize` fields
 - Aggregates by asset ID with request count, average size, and total bandwidth
+- **NEW: Detailed asset view showing IP addresses, referrers, and status codes**
 - Alternate "By Type" view with extension breakdowns for images/files
 - Sort by ID, extension, request count, average size, or bandwidth
 - Open the selected asset URL in your system browser
@@ -34,6 +35,7 @@ sanity-log-explorer <path-to-log.ndjson>
 
 - `↑/↓` or `j/k`: move selection
 - `←/→` or `h/l`: switch tabs
+- `i`: show detailed view with IP addresses, referrers, and status codes
 - `Enter`: open selected asset URL
 - `q` or `⌃C`: quit
 - `?`: open help
