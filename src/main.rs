@@ -15,7 +15,7 @@ use ratatui::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     fs::File,
     io::{self, BufRead, BufReader, Stderr},
@@ -30,6 +30,10 @@ struct PathStats {
     request_count: u64,
     request_size_sum: u64,
     bandwidth_sum: u64,
+    unique_ips: HashSet<String>,
+    referrers: HashMap<String, u64>,
+    status_codes: HashMap<u16, u64>,
+    user_agents: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +108,7 @@ struct App {
     table_state: TableState,
     view_mode: ViewMode,
     show_help: bool,
+    show_details: bool,
 }
 
 impl App {
@@ -116,6 +121,7 @@ impl App {
             table_state: TableState::default(),
             view_mode: ViewMode::Path,
             show_help: false,
+            show_details: false,
         };
         app.rebuild_view();
         if !app.items.is_empty() {
@@ -253,8 +259,16 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         app.show_help = !app.show_help;
         return false;
     }
+    if key.code == KeyCode::Char('i') && !app.show_help {
+        app.show_details = !app.show_details;
+        return false;
+    }
     if app.show_help && key.code == KeyCode::Esc {
         app.show_help = false;
+        return false;
+    }
+    if app.show_details && key.code == KeyCode::Esc {
+        app.show_details = false;
         return false;
     }
     match key.code {
@@ -295,6 +309,8 @@ fn render(frame: &mut Frame, app: &mut App) {
     render_footer(frame, chunks[2]);
     if app.show_help {
         render_help_popup(frame, frame.size());
+    } else if app.show_details {
+        render_details_panel(frame, frame.size(), app);
     }
 }
 
@@ -356,6 +372,11 @@ fn render_help_popup(frame: &mut Frame, area: Rect) {
             Span::raw("next tab"),
         ])),
         ListItem::new(Line::from(vec![
+            key_cell("i"),
+            spacer.clone(),
+            Span::raw("show asset details (IPs, referrers)"),
+        ])),
+        ListItem::new(Line::from(vec![
             key_cell("Enter"),
             spacer.clone(),
             Span::raw("open selected asset"),
@@ -363,7 +384,7 @@ fn render_help_popup(frame: &mut Frame, area: Rect) {
         ListItem::new(Line::from(vec![
             key_cell("Esc"),
             spacer.clone(),
-            Span::raw("close help"),
+            Span::raw("close help/details"),
         ])),
         ListItem::new(Line::from(vec![key_cell("q"), spacer, Span::raw("quit")])),
     ];
@@ -420,6 +441,162 @@ fn render_help_popup(frame: &mut Frame, area: Rect) {
     frame.render_widget(subtitle, content[0]);
     frame.render_widget(list, list_rect);
     frame.render_widget(paragraph, details_rect);
+}
+
+fn render_details_panel(frame: &mut Frame, area: Rect, app: &App) {
+    // Get the selected item
+    let selected_idx = match app.table_state.selected() {
+        Some(idx) => idx,
+        None => return,
+    };
+
+    let item = match app.items.get(selected_idx) {
+        Some(item) => item,
+        None => return,
+    };
+
+    // Find the corresponding PathStats
+    let stats = app.base_items.iter()
+        .find(|s| {
+            let (id, _) = asset_id_and_ext(&s.path, detect_request_type(&s.path));
+            id == item.label
+        });
+
+    let popup = centered_rect_clamped(80, 80, 25, area);
+    let block = Block::default()
+        .title(format!(" Details: {} ", item.label))
+        .borders(Borders::ALL)
+        .padding(Padding::uniform(1));
+
+    let inner = block.inner(popup);
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    if let Some(stats) = stats {
+        let chunks = Layout::vertical([
+            Constraint::Length(3),  // Basic info
+            Constraint::Length(1),  // Separator
+            Constraint::Min(5),     // IPs
+            Constraint::Length(1),  // Separator
+            Constraint::Min(5),     // Referrers
+            Constraint::Length(1),  // Separator
+            Constraint::Min(3),     // Status codes
+        ]).split(inner);
+
+        // Basic info
+        let basic_info = vec![
+            Line::from(vec![
+                Span::styled("Path: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(&stats.path),
+            ]),
+            Line::from(vec![
+                Span::styled("Requests: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(format_number(stats.request_count)),
+                Span::raw("  "),
+                Span::styled("Bandwidth: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(format_bytes(stats.bandwidth_sum)),
+            ]),
+            Line::from(vec![
+                Span::styled("Unique IPs: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(stats.unique_ips.len().to_string()),
+            ]),
+        ];
+        let basic_paragraph = Paragraph::new(basic_info);
+        frame.render_widget(basic_paragraph, chunks[0]);
+
+        // Top IPs
+        let mut ip_counts: HashMap<&str, u64> = HashMap::new();
+        for ip in &stats.unique_ips {
+            *ip_counts.entry(ip.as_str()).or_insert(0) += 1;
+        }
+        let mut sorted_ips: Vec<_> = stats.unique_ips.iter().collect();
+        sorted_ips.sort();
+        sorted_ips.truncate(10);
+
+        let ip_title = Line::from(Span::styled("Top IP Addresses", Style::default().add_modifier(Modifier::BOLD)));
+        let ip_items: Vec<Line> = sorted_ips.iter()
+            .map(|ip| Line::from(format!("  {}", ip)))
+            .collect();
+
+        let mut ip_lines = vec![ip_title];
+        ip_lines.extend(ip_items);
+        let ip_paragraph = Paragraph::new(ip_lines);
+        frame.render_widget(ip_paragraph, chunks[2]);
+
+        // Top Referrers
+        let mut sorted_referrers: Vec<_> = stats.referrers.iter().collect();
+        sorted_referrers.sort_by(|a, b| b.1.cmp(a.1));
+        sorted_referrers.truncate(10);
+
+        let referrer_title = Line::from(Span::styled("Top Referrers", Style::default().add_modifier(Modifier::BOLD)));
+        let referrer_items: Vec<Line> = if sorted_referrers.is_empty() {
+            vec![Line::from("  (no referrers)")]
+        } else {
+            sorted_referrers.iter()
+                .map(|(ref_url, count)| {
+                    let display_url = if ref_url.len() > 60 {
+                        format!("{}...", &ref_url[..60])
+                    } else {
+                        ref_url.to_string()
+                    };
+                    Line::from(format!("  {} ({})", display_url, count))
+                })
+                .collect()
+        };
+
+        let mut referrer_lines = vec![referrer_title];
+        referrer_lines.extend(referrer_items);
+        let referrer_paragraph = Paragraph::new(referrer_lines);
+        frame.render_widget(referrer_paragraph, chunks[4]);
+
+        // Status Codes
+        let mut sorted_status: Vec<_> = stats.status_codes.iter().collect();
+        sorted_status.sort_by(|a, b| a.0.cmp(b.0));
+
+        let status_title = Line::from(Span::styled("Status Codes", Style::default().add_modifier(Modifier::BOLD)));
+        let status_items: Vec<Line> = if sorted_status.is_empty() {
+            vec![Line::from("  (no status codes recorded)")]
+        } else {
+            sorted_status.iter()
+                .map(|(code, count)| {
+                    let color = match **code {
+                        200..=299 => Color::Green,
+                        300..=399 => Color::Yellow,
+                        400..=499 => Color::Magenta,
+                        500..=599 => Color::Red,
+                        _ => Color::Gray,
+                    };
+                    Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(format!("{}: ", code), Style::default().fg(color)),
+                        Span::raw(format!("{} requests", count)),
+                    ])
+                })
+                .collect()
+        };
+
+        let mut status_lines = vec![status_title];
+        status_lines.extend(status_items);
+        let status_paragraph = Paragraph::new(status_lines);
+        frame.render_widget(status_paragraph, chunks[6]);
+
+        // Instructions at the bottom
+        let instructions = Paragraph::new("Press ESC or 'i' to close")
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(Color::DarkGray));
+        let bottom_area = Rect {
+            x: inner.x,
+            y: inner.y + inner.height - 1,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(instructions, bottom_area);
+    } else {
+        let error = Paragraph::new("No details available for this item")
+            .alignment(Alignment::Center);
+        frame.render_widget(error, inner);
+    }
 }
 
 fn centered_rect_clamped(percent_x: u16, percent_y: u16, min_height: u16, rect: Rect) -> Rect {
@@ -529,7 +706,7 @@ fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect) {
-    let footer = Paragraph::new("Press ? for help")
+    let footer = Paragraph::new("Press ? for help • i for details")
         .alignment(Alignment::Left)
         .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, area);
@@ -621,6 +798,10 @@ fn load_stats(path: &str) -> Result<Vec<PathStats>> {
             request_count: 0,
             request_size_sum: 0,
             bandwidth_sum: 0,
+            unique_ips: HashSet::new(),
+            referrers: HashMap::new(),
+            status_codes: HashMap::new(),
+            user_agents: HashMap::new(),
         });
 
         entry.request_count += 1;
@@ -631,6 +812,32 @@ fn load_stats(path: &str) -> Result<Vec<PathStats>> {
 
         if let Some(resp) = body.get("responseSize").and_then(as_u64) {
             entry.bandwidth_sum += resp;
+        }
+
+        // Collect IP addresses
+        if let Some(ip) = body.get("remoteIp").and_then(|v| v.as_str()) {
+            entry.unique_ips.insert(ip.to_string());
+        }
+
+        // Collect referrers
+        if let Some(referrer) = body.get("referer").and_then(|v| v.as_str()) {
+            if !referrer.is_empty() {
+                *entry.referrers.entry(referrer.to_string()).or_insert(0) += 1;
+            }
+        }
+
+        // Collect status codes
+        if let Some(status) = body.get("status").and_then(|v| v.as_u64()) {
+            if status > 0 {
+                *entry.status_codes.entry(status as u16).or_insert(0) += 1;
+            }
+        }
+
+        // Collect user agents
+        if let Some(ua) = body.get("userAgent").and_then(|v| v.as_str()) {
+            if !ua.is_empty() {
+                *entry.user_agents.entry(ua.to_string()).or_insert(0) += 1;
+            }
         }
     }
 
@@ -1033,6 +1240,18 @@ fn format_count(value: u64) -> String {
         return format!("{:.1}K", value as f64 / 1_000.0);
     }
     value.to_string()
+}
+
+fn format_number(value: u64) -> String {
+    let s = value.to_string();
+    let mut result = String::new();
+    for (i, c) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            result.insert(0, ',');
+        }
+        result.insert(0, c);
+    }
+    result
 }
 
 fn open_url(url: &str) -> Result<()> {
