@@ -15,7 +15,7 @@ use ratatui::{
 };
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     env,
     fs::File,
     io::{self, BufRead, BufReader, Stderr},
@@ -30,10 +30,16 @@ struct PathStats {
     request_count: u64,
     request_size_sum: u64,
     bandwidth_sum: u64,
-    unique_ips: HashSet<String>,
+    unique_ips: HashMap<String, IpUsage>,
     referrers: HashMap<String, u64>,
     status_codes: HashMap<u16, u64>,
     user_agents: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct IpUsage {
+    request_count: u64,
+    bandwidth_sum: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +55,7 @@ enum SortField {
 enum ViewMode {
     Path,
     Type,
+    Date,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +64,7 @@ enum RequestType {
     File,
     Query,
     Other,
+    Date,
 }
 
 impl RequestType {
@@ -66,6 +74,7 @@ impl RequestType {
             RequestType::File => 'F',
             RequestType::Query => 'Q',
             RequestType::Other => '?',
+            RequestType::Date => 'D',
         }
     }
 
@@ -75,9 +84,26 @@ impl RequestType {
             RequestType::File => Color::Blue,
             RequestType::Query => Color::Yellow,
             RequestType::Other => Color::Gray,
+            RequestType::Date => Color::Cyan,
         }
     }
 }
+
+#[derive(Debug, Clone, Default)]
+struct DateStats {
+    date: String,
+    request_count: u64,
+    bandwidth_sum: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DayPathMetrics {
+    request_count: u64,
+    request_size_sum: u64,
+    bandwidth_sum: u64,
+}
+
+type PerDayPath = HashMap<String, HashMap<String, DayPathMetrics>>;
 
 #[derive(Debug, Clone)]
 struct DisplayRow {
@@ -102,6 +128,10 @@ impl DisplayRow {
 
 struct App {
     base_items: Vec<PathStats>,
+    date_items: Vec<DateStats>,
+    per_day: PerDayPath,
+    filter_date: Option<String>,
+    filtered_items: Vec<PathStats>,
     items: Vec<DisplayRow>,
     sort_field: SortField,
     descending: bool,
@@ -112,9 +142,17 @@ struct App {
 }
 
 impl App {
-    fn new(base_items: Vec<PathStats>) -> Self {
+    fn new(
+        base_items: Vec<PathStats>,
+        date_items: Vec<DateStats>,
+        per_day: PerDayPath,
+    ) -> Self {
         let mut app = Self {
             base_items,
+            date_items,
+            per_day,
+            filter_date: None,
+            filtered_items: Vec::new(),
             items: Vec::new(),
             sort_field: SortField::Bandwidth,
             descending: true,
@@ -128,6 +166,29 @@ impl App {
             app.table_state.select(Some(0));
         }
         app
+    }
+
+    fn active_path_items(&self) -> &[PathStats] {
+        if self.filter_date.is_some() {
+            &self.filtered_items
+        } else {
+            &self.base_items
+        }
+    }
+
+    fn set_filter(&mut self, date: String) {
+        self.filtered_items = synthesize_day_pathstats(&self.base_items, &self.per_day, &date);
+        self.filter_date = Some(date);
+        self.view_mode = ViewMode::Path;
+        self.rebuild_view();
+        self.table_state.select(if self.items.is_empty() { None } else { Some(0) });
+    }
+
+    fn clear_filter(&mut self) {
+        self.filter_date = None;
+        self.filtered_items.clear();
+        self.rebuild_view();
+        self.clamp_selection();
     }
 
     fn set_sort(&mut self, field: SortField) {
@@ -144,28 +205,53 @@ impl App {
     fn toggle_view(&mut self) {
         self.view_mode = match self.view_mode {
             ViewMode::Path => ViewMode::Type,
-            ViewMode::Type => ViewMode::Path,
+            ViewMode::Type => ViewMode::Date,
+            ViewMode::Date => ViewMode::Path,
         };
         self.rebuild_view();
         self.clamp_selection();
     }
 
     fn next_view(&mut self) {
-        if self.view_mode == ViewMode::Path {
-            self.toggle_view();
+        let next = match self.view_mode {
+            ViewMode::Path => ViewMode::Type,
+            ViewMode::Type => ViewMode::Date,
+            ViewMode::Date => ViewMode::Date,
+        };
+        if next != self.view_mode {
+            self.view_mode = next;
+            self.rebuild_view();
+            self.clamp_selection();
         }
     }
 
     fn previous_view(&mut self) {
-        if self.view_mode == ViewMode::Type {
-            self.toggle_view();
+        let prev = match self.view_mode {
+            ViewMode::Path => ViewMode::Path,
+            ViewMode::Type => ViewMode::Path,
+            ViewMode::Date => ViewMode::Type,
+        };
+        if prev != self.view_mode {
+            self.view_mode = prev;
+            self.rebuild_view();
+            self.clamp_selection();
         }
     }
 
     fn rebuild_view(&mut self) {
         let descending = self.descending;
         let field = self.sort_field;
-        self.items = build_display_rows(&self.base_items, self.view_mode, field, descending);
+        let path_source: &[PathStats] = match self.view_mode {
+            ViewMode::Date => &self.base_items,
+            _ => self.active_path_items(),
+        };
+        self.items = build_display_rows(
+            path_source,
+            &self.date_items,
+            self.view_mode,
+            field,
+            descending,
+        );
     }
 
     fn clamp_selection(&mut self) {
@@ -211,10 +297,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let stats = load_stats(&path).with_context(|| format!("failed to load {path}"))?;
+    let (stats, dates, per_day) =
+        load_stats(&path).with_context(|| format!("failed to load {path}"))?;
     let mut terminal = setup_terminal()?;
 
-    let result = run_app(&mut terminal, stats);
+    let result = run_app(&mut terminal, stats, dates, per_day);
 
     restore_terminal(&mut terminal)?;
     result
@@ -235,8 +322,13 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stderr>>) -> Result
     Ok(())
 }
 
-fn run_app(terminal: &mut Terminal<CrosstermBackend<Stderr>>, items: Vec<PathStats>) -> Result<()> {
-    let mut app = App::new(items);
+fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<Stderr>>,
+    items: Vec<PathStats>,
+    dates: Vec<DateStats>,
+    per_day: PerDayPath,
+) -> Result<()> {
+    let mut app = App::new(items, dates, per_day);
     loop {
         terminal.draw(|frame| render(frame, &mut app))?;
 
@@ -271,6 +363,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         app.show_details = false;
         return false;
     }
+    if key.code == KeyCode::Esc && app.filter_date.is_some() {
+        app.clear_filter();
+        return false;
+    }
     match key.code {
         KeyCode::Char('q') => return true,
         KeyCode::Up | KeyCode::Char('k') => app.previous(),
@@ -281,7 +377,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Enter => {
             if let Some(selected) = app.table_state.selected() {
                 if let Some(item) = app.items.get(selected) {
-                    if let Some(url) = item.open_url.as_deref() {
+                    if app.view_mode == ViewMode::Date && item.req_type == RequestType::Date {
+                        let date = item.label.clone();
+                        app.set_filter(date);
+                    } else if let Some(url) = item.open_url.as_deref() {
                         let _ = open_url(url);
                     }
                 }
@@ -317,9 +416,9 @@ fn render(frame: &mut Frame, app: &mut App) {
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::horizontal([Constraint::Length(22), Constraint::Min(0)]).split(area);
     render_title(frame, chunks[0]);
-    let right = Layout::horizontal([Constraint::Length(22), Constraint::Min(0)]).split(chunks[1]);
+    let right = Layout::horizontal([Constraint::Length(34), Constraint::Min(0)]).split(chunks[1]);
     render_tabs(frame, right[0], app);
-    render_tabs_hint(frame, right[1]);
+    render_tabs_hint(frame, right[1], app);
 }
 
 fn render_title(frame: &mut Frame, area: Rect) {
@@ -379,12 +478,12 @@ fn render_help_popup(frame: &mut Frame, area: Rect) {
         ListItem::new(Line::from(vec![
             key_cell("Enter"),
             spacer.clone(),
-            Span::raw("open selected asset"),
+            Span::raw("open asset · on date row: drill into that day"),
         ])),
         ListItem::new(Line::from(vec![
             key_cell("Esc"),
             spacer.clone(),
-            Span::raw("close help/details"),
+            Span::raw("close help/details · clear date filter"),
         ])),
         ListItem::new(Line::from(vec![key_cell("q"), spacer, Span::raw("quit")])),
     ];
@@ -474,50 +573,98 @@ fn render_details_panel(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, popup);
 
     if let Some(stats) = stats {
-        let chunks = Layout::vertical([
-            Constraint::Length(3),  // Basic info
-            Constraint::Length(1),  // Separator
-            Constraint::Min(5),     // IPs
-            Constraint::Length(1),  // Separator
-            Constraint::Min(5),     // Referrers
-            Constraint::Length(1),  // Separator
-            Constraint::Min(3),     // Status codes
-        ]).split(inner);
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(Color::DarkGray);
 
-        // Basic info
-        let basic_info = vec![
-            Line::from(vec![
-                Span::styled("Path: ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(&stats.path),
-            ]),
-            Line::from(vec![
-                Span::styled("Requests: ", Style::default().add_modifier(Modifier::BOLD)),
+        let mut basic_info: Vec<Line> = Vec::new();
+        basic_info.push(Line::from(vec![
+            Span::styled("Path: ", bold),
+            Span::raw(stats.path.clone()),
+        ]));
+
+        if let Some(date) = &app.filter_date {
+            basic_info.push(Line::from(vec![
+                Span::styled(format!("On {}: ", date), bold),
+                Span::raw(format!("{} requests", format_number(item.request_count))),
+                Span::raw("  "),
+                Span::raw(format_bytes(item.bandwidth_sum)),
+            ]));
+            basic_info.push(Line::from(vec![
+                Span::styled("All-time:    ", dim),
+                Span::styled(
+                    format!("{} requests", format_number(stats.request_count)),
+                    dim,
+                ),
+                Span::styled("  ", dim),
+                Span::styled(format_bytes(stats.bandwidth_sum), dim),
+            ]));
+        } else {
+            basic_info.push(Line::from(vec![
+                Span::styled("Requests: ", bold),
                 Span::raw(format_number(stats.request_count)),
                 Span::raw("  "),
-                Span::styled("Bandwidth: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled("Bandwidth: ", bold),
                 Span::raw(format_bytes(stats.bandwidth_sum)),
-            ]),
-            Line::from(vec![
-                Span::styled("Unique IPs: ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(stats.unique_ips.len().to_string()),
-            ]),
-        ];
+            ]));
+        }
+
+        basic_info.push(Line::from(vec![
+            Span::styled("Unique IPs: ", bold),
+            Span::raw(stats.unique_ips.len().to_string()),
+            Span::styled(
+                if app.filter_date.is_some() {
+                    "  (across all dates)"
+                } else {
+                    ""
+                },
+                dim,
+            ),
+        ]));
+
+        let basic_height = basic_info.len() as u16;
+        let chunks = Layout::vertical([
+            Constraint::Length(basic_height),
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(inner);
+
         let basic_paragraph = Paragraph::new(basic_info);
         frame.render_widget(basic_paragraph, chunks[0]);
 
-        // Top IPs
-        let mut ip_counts: HashMap<&str, u64> = HashMap::new();
-        for ip in &stats.unique_ips {
-            *ip_counts.entry(ip.as_str()).or_insert(0) += 1;
-        }
-        let mut sorted_ips: Vec<_> = stats.unique_ips.iter().collect();
-        sorted_ips.sort();
+        // Top IPs by bandwidth
+        let mut sorted_ips: Vec<(&String, &IpUsage)> = stats.unique_ips.iter().collect();
+        sorted_ips.sort_by(|a, b| b.1.bandwidth_sum.cmp(&a.1.bandwidth_sum));
         sorted_ips.truncate(10);
 
-        let ip_title = Line::from(Span::styled("Top IP Addresses", Style::default().add_modifier(Modifier::BOLD)));
-        let ip_items: Vec<Line> = sorted_ips.iter()
-            .map(|ip| Line::from(format!("  {}", ip)))
-            .collect();
+        let scope_suffix = if app.filter_date.is_some() {
+            " (all-time)"
+        } else {
+            ""
+        };
+        let ip_title = Line::from(vec![
+            Span::styled("Top IP Addresses by bandwidth", bold),
+            Span::styled(scope_suffix, dim),
+        ]);
+        let ip_items: Vec<Line> = if sorted_ips.is_empty() {
+            vec![Line::from("  (no IPs recorded)")]
+        } else {
+            sorted_ips
+                .iter()
+                .map(|(ip, usage)| {
+                    Line::from(format!(
+                        "  {:<16}  {:>5} req   {}",
+                        ip,
+                        format_count(usage.request_count),
+                        format_bytes(usage.bandwidth_sum),
+                    ))
+                })
+                .collect()
+        };
 
         let mut ip_lines = vec![ip_title];
         ip_lines.extend(ip_items);
@@ -529,7 +676,10 @@ fn render_details_panel(frame: &mut Frame, area: Rect, app: &App) {
         sorted_referrers.sort_by(|a, b| b.1.cmp(a.1));
         sorted_referrers.truncate(10);
 
-        let referrer_title = Line::from(Span::styled("Top Referrers", Style::default().add_modifier(Modifier::BOLD)));
+        let referrer_title = Line::from(vec![
+            Span::styled("Top Referrers", bold),
+            Span::styled(scope_suffix, dim),
+        ]);
         let referrer_items: Vec<Line> = if sorted_referrers.is_empty() {
             vec![Line::from("  (no referrers)")]
         } else {
@@ -554,7 +704,10 @@ fn render_details_panel(frame: &mut Frame, area: Rect, app: &App) {
         let mut sorted_status: Vec<_> = stats.status_codes.iter().collect();
         sorted_status.sort_by(|a, b| a.0.cmp(b.0));
 
-        let status_title = Line::from(Span::styled("Status Codes", Style::default().add_modifier(Modifier::BOLD)));
+        let status_title = Line::from(vec![
+            Span::styled("Status Codes", bold),
+            Span::styled(scope_suffix, dim),
+        ]);
         let status_items: Vec<Line> = if sorted_status.is_empty() {
             vec![Line::from("  (no status codes recorded)")]
         } else {
@@ -617,13 +770,14 @@ fn centered_rect_clamped(percent_x: u16, percent_y: u16, min_height: u16, rect: 
 
 fn render_tabs(frame: &mut Frame, area: Rect, app: &App) {
     let base_style = Style::default();
-    let titles = ["By Asset", "By Type"]
+    let titles = ["By Asset", "By Type", "By Date"]
         .iter()
         .map(|title| Line::from(Span::styled(*title, base_style)))
         .collect::<Vec<_>>();
     let selected = match app.view_mode {
         ViewMode::Path => 0,
         ViewMode::Type => 1,
+        ViewMode::Date => 2,
     };
     let tabs = Tabs::new(titles)
         .select(selected)
@@ -633,10 +787,25 @@ fn render_tabs(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(tabs, area);
 }
 
-fn render_tabs_hint(frame: &mut Frame, area: Rect) {
-    let hint = Paragraph::new("←→ switch tabs")
-        .alignment(Alignment::Right)
-        .style(Style::default().fg(Color::DarkGray));
+fn render_tabs_hint(frame: &mut Frame, area: Rect, app: &App) {
+    let line = if let Some(date) = &app.filter_date {
+        Line::from(vec![
+            Span::styled("Filter: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                date.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" (Esc to clear)", Style::default().fg(Color::DarkGray)),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "←→ switch tabs",
+            Style::default().fg(Color::DarkGray),
+        ))
+    };
+    let hint = Paragraph::new(line).alignment(Alignment::Right);
     frame.render_widget(hint, area);
 }
 fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -674,7 +843,11 @@ fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let divider_top = divider_row(id_width);
     let divider_bottom = divider_row(id_width);
-    let totals_row = totals_row(&app.base_items, id_width);
+    let totals_source: &[PathStats] = match app.view_mode {
+        ViewMode::Date => &app.base_items,
+        _ => app.active_path_items(),
+    };
+    let totals_row = totals_row(totals_source, id_width);
     let rows = std::iter::once(divider_top)
         .chain(rows)
         .chain(std::iter::once(divider_bottom))
@@ -757,10 +930,12 @@ fn header_line(label: &str, shortcut: char, app: &App, field: SortField) -> Line
     Line::from(spans)
 }
 
-fn load_stats(path: &str) -> Result<Vec<PathStats>> {
+fn load_stats(path: &str) -> Result<(Vec<PathStats>, Vec<DateStats>, PerDayPath)> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut map: HashMap<String, PathStats> = HashMap::new();
+    let mut date_map: HashMap<String, DateStats> = HashMap::new();
+    let mut per_day: PerDayPath = HashMap::new();
 
     for line in reader.lines() {
         let line = line?;
@@ -776,6 +951,12 @@ fn load_stats(path: &str) -> Result<Vec<PathStats>> {
             Some(Value::Object(map)) => map,
             _ => continue,
         };
+
+        let date_key = value
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.get(..10))
+            .map(|s| s.to_string());
 
         let url_str = match body.get("url").and_then(|v| v.as_str()) {
             Some(url) => url,
@@ -798,7 +979,7 @@ fn load_stats(path: &str) -> Result<Vec<PathStats>> {
             request_count: 0,
             request_size_sum: 0,
             bandwidth_sum: 0,
-            unique_ips: HashSet::new(),
+            unique_ips: HashMap::new(),
             referrers: HashMap::new(),
             status_codes: HashMap::new(),
             user_agents: HashMap::new(),
@@ -806,17 +987,35 @@ fn load_stats(path: &str) -> Result<Vec<PathStats>> {
 
         entry.request_count += 1;
 
-        if let Some(req) = body.get("requestSize").and_then(as_u64) {
-            entry.request_size_sum += req;
+        let req_size = body.get("requestSize").and_then(as_u64).unwrap_or(0);
+        let resp_size = body.get("responseSize").and_then(as_u64).unwrap_or(0);
+
+        entry.request_size_sum += req_size;
+        entry.bandwidth_sum += resp_size;
+
+        if let Some(date) = date_key {
+            let day = date_map
+                .entry(date.clone())
+                .or_insert_with(|| DateStats {
+                    date: date.clone(),
+                    request_count: 0,
+                    bandwidth_sum: 0,
+                });
+            day.request_count += 1;
+            day.bandwidth_sum += resp_size;
+
+            let day_paths = per_day.entry(date).or_default();
+            let path_metrics = day_paths.entry(path.to_string()).or_default();
+            path_metrics.request_count += 1;
+            path_metrics.request_size_sum += req_size;
+            path_metrics.bandwidth_sum += resp_size;
         }
 
-        if let Some(resp) = body.get("responseSize").and_then(as_u64) {
-            entry.bandwidth_sum += resp;
-        }
-
-        // Collect IP addresses
+        // Collect per-IP request count and bandwidth
         if let Some(ip) = body.get("remoteIp").and_then(|v| v.as_str()) {
-            entry.unique_ips.insert(ip.to_string());
+            let usage = entry.unique_ips.entry(ip.to_string()).or_default();
+            usage.request_count += 1;
+            usage.bandwidth_sum += resp_size;
         }
 
         // Collect referrers
@@ -843,7 +1042,41 @@ fn load_stats(path: &str) -> Result<Vec<PathStats>> {
 
     let mut stats: Vec<PathStats> = map.into_values().collect();
     stats.sort_by(|a, b| b.bandwidth_sum.cmp(&a.bandwidth_sum));
-    Ok(stats)
+
+    let mut dates: Vec<DateStats> = date_map.into_values().collect();
+    dates.sort_by(|a, b| a.date.cmp(&b.date));
+
+    Ok((stats, dates, per_day))
+}
+
+fn synthesize_day_pathstats(
+    base_items: &[PathStats],
+    per_day: &PerDayPath,
+    date: &str,
+) -> Vec<PathStats> {
+    let day_map = match per_day.get(date) {
+        Some(m) => m,
+        None => return Vec::new(),
+    };
+    let lookup: HashMap<&str, &PathStats> =
+        base_items.iter().map(|p| (p.path.as_str(), p)).collect();
+    day_map
+        .iter()
+        .filter_map(|(path, metrics)| {
+            let base = lookup.get(path.as_str())?;
+            Some(PathStats {
+                path: path.clone(),
+                sample_url: base.sample_url.clone(),
+                request_count: metrics.request_count,
+                request_size_sum: metrics.request_size_sum,
+                bandwidth_sum: metrics.bandwidth_sum,
+                unique_ips: HashMap::new(),
+                referrers: HashMap::new(),
+                status_codes: HashMap::new(),
+                user_agents: HashMap::new(),
+            })
+        })
+        .collect()
 }
 
 fn as_u64(value: &Value) -> Option<u64> {
@@ -891,6 +1124,7 @@ fn visible_range(
 
 fn build_display_rows(
     base_items: &[PathStats],
+    date_items: &[DateStats],
     view_mode: ViewMode,
     field: SortField,
     descending: bool,
@@ -917,6 +1151,22 @@ fn build_display_rows(
             rows
         }
         ViewMode::Type => build_type_rows(base_items, field, descending),
+        ViewMode::Date => {
+            let mut rows: Vec<DisplayRow> = date_items
+                .iter()
+                .map(|item| DisplayRow {
+                    label: item.date.clone(),
+                    ext: String::new(),
+                    request_count: item.request_count,
+                    bandwidth_sum: item.bandwidth_sum,
+                    req_type: RequestType::Date,
+                    open_url: None,
+                    is_group: false,
+                })
+                .collect();
+            sort_display_rows(&mut rows, field, descending);
+            rows
+        }
     }
 }
 
@@ -1048,6 +1298,7 @@ fn type_label(kind: RequestType) -> &'static str {
         RequestType::File => "Files",
         RequestType::Query => "GROQ Queries",
         RequestType::Other => "Other",
+        RequestType::Date => "Date",
     }
 }
 
@@ -1166,6 +1417,7 @@ fn asset_id_and_ext(path: &str, kind: RequestType) -> (String, String) {
             let ext = extract_extension(&remainder).unwrap_or_default();
             (remainder, format_ext(&ext))
         }
+        RequestType::Date => (path.to_string(), String::new()),
     }
 }
 
